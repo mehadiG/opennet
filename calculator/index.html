@@ -1,0 +1,58 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Pink Calculator</title>
+    <link rel="stylesheet" href="style.css">
+    <!-- Import a digital font for the display if possible, otherwise use monospace -->
+    <link href="https://fonts.googleapis.com/css2?family=Orbitron:wght@400;700&display=swap" rel="stylesheet">
+</head>
+<body>
+    <div class="calculator-container">
+        <div class="calculator-body">
+            <div class="display-container">
+                <div class="memory-indicator" id="memory-indicator">MEMORY</div>
+                <input type="text" class="display-screen" id="display" value="0" readonly>
+            </div>
+            <div class="keypad">
+                <!-- Row 1 -->
+                <button class="btn fn" onclick="handleMemory('MRC')">MRC</button>
+                <button class="btn fn" onclick="handleMemory('M-')">M-</button>
+                <button class="btn fn" onclick="handleMemory('M+')">M+</button>
+                <button class="btn fn" onclick="calculateSquareRoot()">√</button>
+                <button class="btn fn" onclick="calculatePercentage()">%</button>
+
+                <!-- Row 2 -->
+                <button class="btn fn" onclick="backspace()">→</button>
+                <button class="btn num" onclick="appendNumber('7')">7</button>
+                <button class="btn num" onclick="appendNumber('8')">8</button>
+                <button class="btn num" onclick="appendNumber('9')">9</button>
+                <button class="btn op" onclick="setOperation('/')">÷</button>
+
+                <!-- Row 3 -->
+                <button class="btn clear ce" onclick="clearEntry()">CE</button>
+                <button class="btn num" onclick="appendNumber('4')">4</button>
+                <button class="btn num" onclick="appendNumber('5')">5</button>
+                <button class="btn num" onclick="appendNumber('6')">6</button>
+                <button class="btn op" onclick="setOperation('*')">×</button>
+
+                <!-- Row 4 -->
+                <button class="btn clear ac" onclick="clearAll()">AC</button>
+                <button class="btn num" onclick="appendNumber('1')">1</button>
+                <button class="btn num" onclick="appendNumber('2')">2</button>
+                <button class="btn num" onclick="appendNumber('3')">3</button>
+                <button class="btn op" onclick="setOperation('-')">−</button>
+
+                <!-- Row 5 -->
+                <button class="btn num" onclick="appendNumber('0')">0</button>
+                <button class="btn num" onclick="appendNumber('00')">00</button>
+                <button class="btn num" onclick="appendDecimal()">.</button>
+                <button class="btn op" onclick="calculate()">=</button>
+                <button class="btn op" onclick="setOperation('+')">+</button>
+            </div>
+        </div>
+    </div>
+    <script src="script.js"></script>
+</body>
+</html>
