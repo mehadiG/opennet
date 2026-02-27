@@ -1,29 +1,35 @@
+
 import sys
 import os.path
-sys.path.insert(0, os.path.abspath("./simple-dnn"))
-
 import numpy as np
 import scipy
-import tensorflow as tf
-import tensorflow.contrib.slim as slim
+import scipy.spatial
 import time
+import optax
+from flax import linen as nn
 
-from simple_dnn.util.format import UnitPosNegScale, reshape_pad
-
-from open_net import OpenNetBase
+# Assuming opennet is in the same directory or accessible
+try:
+    from opennet.opennet import OpenNetBase, OpenNetFlat, OpenNetCNN, UnitPosNegScale
+except ImportError:
+    from opennet import OpenNetBase, OpenNetFlat, OpenNetCNN, UnitPosNegScale
 
 # Download OSDN from https://github.com/abhijitbendale/OSDN and compile libmr.
 sys.path.insert(0, os.path.abspath("./OSDN"))
-import libmr
+try:
+    import libmr
+except ImportError:
+    print("Warning: libmr not found. OpenMax functionality will not work.")
+    libmr = None
 
 class OpenMaxBase(OpenNetBase):
     def __init__(self, x_dim, y_dim,
                  h_dims=[128],
-                 activation_fn=tf.nn.relu,
+                 activation_fn=nn.relu,
                  x_scale=UnitPosNegScale.scale,
                  x_inverse_scale=UnitPosNegScale.inverse_scale,
                  x_reshape=None,
-                 c_opt=tf.train.AdamOptimizer(learning_rate=0.001, beta1=0.5),
+                 c_opt=optax.adam(learning_rate=0.001, b1=0.5),
                  decision_dist_fn = 'eucos',
                  dropout = True, keep_prob=0.7,
                  batch_size=128, iterations=5000,
@@ -32,34 +38,16 @@ class OpenMaxBase(OpenNetBase):
                  tailsize = 20,
                  alpharank = 4,
                  ):
-        """
-        Args:
-        :param x_dim - dimension of the input
-        :param y_dim - number of known classes.
-        :param h_dims - a list of ints. The of units in each fully connected layer.
-        :param x_inverse_scale - reverse scaling fn. by rescaling from [-1, 1] to original input scale.
-                                If None, the the output of decoder(if there is a decoder) will rescaled.
-        :param x_reshape - a function to reshape the input before feeding to the networks input layer.
-                           If None, the input will not be reshaped.
-        :param c_opt - the Optimizer used when updating based on cross entropy loss. Default is AdamOptimizer.
-        :param decision_dist_fn - distance function used when calculating distance from MAV.
-        :param batch_size - training barch size.
-        :param iterations - number of training iterations.
-        :param display_step - training info displaying interval.
-        :param save_step - model saving interval.
-        :param model_directory - directory to save model in.
-        :param tailsize - int, openmax parameter which specifies the number instances to consider when performing the
-                           weibull tail fitting.
-        :param alpharank = int, openmax parameter which specifies the  number of top-k activation values to take
-                           values when redistributing the activation vector values.
-        """
+
         assert decision_dist_fn in ['euclidean', 'eucos']
         self.tailsize = tailsize
         assert alpharank < y_dim
         self.alpharank = alpharank
 
-        super(OpenMaxBase, self).__init__(
-            x_dim, y_dim, z_dim=y_dim,
+        # We need to set z_dim = y_dim for OpenMax (logits are used as latent)
+
+        super().__init__(
+            x_dim=x_dim, y_dim=y_dim, z_dim=y_dim,
             x_scale=x_scale, x_inverse_scale=x_inverse_scale, x_reshape=x_reshape,
             opt=None, recon_opt=None, c_opt=c_opt,
             decision_dist_fn=decision_dist_fn, dropout=dropout, keep_prob=keep_prob,
@@ -67,21 +55,27 @@ class OpenMaxBase(OpenNetBase):
             display_step=display_step, save_step=save_step,
             model_directory=model_directory,
             ce_loss=True, recon_loss=False, inter_loss=False, intra_loss=False,
-            div_loss=False)
+            div_loss=False
+        )
 
     def dist_from_mav(self, Z, c_mu):
         if self.decision_dist_fn == 'euclidean':
-            return scipy.spatial.distance.cdist(Z, c_mu, metric=self.decision_dist_fn) / 200
+            return scipy.spatial.distance.cdist(Z, c_mu, metric='euclidean') / 200
         elif self.decision_dist_fn == 'eucos':
             return (scipy.spatial.distance.cdist(Z, c_mu, metric='euclidean') / 200) + \
                     scipy.spatial.distance.cdist(Z, c_mu, metric='cosine')
 
     def update_class_stats(self, X, y):
+        # We need to reimplement this because OpenMax logic relies on libmr and weibull fitting
         z = self.latent(X)
         pred_y = self.predict(X)
         correct = (pred_y == np.argmax(y, axis=1))
         z = z[correct]
         pred_y = pred_y[correct]
+
+        if libmr is None:
+             print("libmr not found, skipping weibull fitting.")
+             return
 
         # fit weibull model for each class
         self.mr_model = {}
@@ -90,6 +84,8 @@ class OpenMaxBase(OpenNetBase):
         for c in range(self.y_dim):
             # Calculate Class Mean
             z_c = z[pred_y == c]
+            if len(z_c) == 0:
+                 continue
             mu_c = z_c.mean(axis=0)
             # Fit Weibull
             mr = libmr.MR()
@@ -102,8 +98,11 @@ class OpenMaxBase(OpenNetBase):
     def predict_prob_open(self, X):
         """ Predicts open set class probabilities for X
         """
+        if libmr is None:
+             return self.predict_prob(X)
+
         z =  self.latent(X)
-        pred_test = self.predict(X)
+        # pred_test = self.predict(X) # Unused variable
 
         alpha_weights = [((self.alpharank+1) - i)/float(self.alpharank) for i in range(1, self.alpharank+1)]
         descending_argsort = np.fliplr(np.argsort(z, axis=1))
@@ -116,6 +115,9 @@ class OpenMaxBase(OpenNetBase):
         for i in range(z.shape[0]):  # for each data point
             for alpha in range(self.alpharank):
                 c = descending_argsort[i, alpha]
+                if c not in self.mr_model:
+                     continue
+
                 ws_c = 1 - self.mr_model[c].w_score(all_dist[i, c]) * alpha_weights[alpha]
 
                 z_normalized[i, c] = z[i,c] * ws_c
@@ -123,7 +125,7 @@ class OpenMaxBase(OpenNetBase):
 
         open_prob = np.exp(z_normalized)
         if np.any(open_prob.sum(axis=1)[:,None] == np.inf):
-            print 'Error: Inf value has been returned from w_score function. Consider training with larger tailsize value.'
+            print('Error: Inf value has been returned from w_score function. Consider training with larger tailsize value.')
         open_prob = open_prob / open_prob.sum(axis=1)[:,None]
         return open_prob
 
@@ -149,117 +151,69 @@ class OpenMaxBase(OpenNetBase):
 class OpenMaxFlat(OpenMaxBase):
     def __init__(self, x_dim, y_dim,
                  h_dims=[128],
-                 activation_fn=tf.nn.relu,
-                 x_scale=UnitPosNegScale.scale,
-                 x_inverse_scale=UnitPosNegScale.inverse_scale,
-                 x_reshape=None,
-                 c_opt=tf.train.AdamOptimizer(learning_rate=0.001, beta1=0.5),
-                 decision_dist_fn = 'eucos',
-                 dropout = True, keep_prob=0.7,
-                 batch_size=128, iterations=5000,
-                 display_step=500, save_step=500,
-                 model_directory=None,  # Directory to save trained model to.
-                 tailsize = 20,
-                 alpharank = 4,
-                 ):
-        """
-        Args:
-        :param x_dim - dimension of the input
-        :param y_dim - number of known classes.
-        :param h_dims - a list of ints. The of units in each fully connected layer.
-        :param x_inverse_scale - reverse scaling fn. by rescaling from [-1, 1] to original input scale.
-                                 If None, the the output of decoder(if there is a decoder) will rescaled.
-        :param x_reshape - a function to reshape the input before feeding to the networks input layer.
-                            If None, the input will not be reshaped.
-        :param c_opt - the Optimizer used when updating based on cross entropy loss. Default is AdamOptimizer.
-        :param batch_size - training batch size.
-        :param iterations - number of training iterations.
-        :param display_step - training info displaying interval.
-        :param save_step - model saving interval.
-        :param model_directory - directory to save model in.
-        :param decision_dist_fn - distance function used when calculating distance from MAV.
-        :param tailsize - int, openmax parameter which specifies the number instances to consider when performing the
-                            weibull tail fitting.
-        :param alpharank = int, openmax parameter which specifies the  number of top-k activation values to take
-                            values when redistributing the activation vector values.
-        """
+                 activation_fn=nn.relu,
+                 **kwargs):
 
         # Network Setting
-        if isinstance(h_dims, list) or isinstance(h_dims, tuple):
+        if isinstance(h_dims, (list, tuple)):
             self.h_dims = h_dims
         else:
             self.h_dims = [h_dims]
 
         self.activation_fn = activation_fn
 
-        super(OpenMaxFlat, self).__init__(
-            x_dim, y_dim,
-            x_scale=x_scale, x_inverse_scale=x_inverse_scale, x_reshape=x_reshape,
-            c_opt=c_opt,
-            decision_dist_fn=decision_dist_fn, dropout=dropout, keep_prob=keep_prob,
-            batch_size=batch_size, iterations=iterations,
-            display_step=display_step, save_step=save_step,
-            model_directory=model_directory,
-            tailsize=tailsize, alpharank=alpharank)
+        super().__init__(x_dim, y_dim, h_dims=h_dims, activation_fn=activation_fn, **kwargs)
 
-        self.model_params += ['h_dims', 'activation_fn']
+    def create_model(self):
+        # OpenMaxFlat uses the base OpenNetFlat model structure,
+        # but z_dim = y_dim and z layer is the logits layer essentially.
+        # In OpenNetFlat: z -> logits.
+        # But in OpenMaxFlat (TF), encoder returns z.
+        # And logits = z.
+        # So we need a custom model where z is the output, and logits is just z.
+
+        return FlatModelOpenMax(
+            x_dim=self.x_dim,
+            y_dim=self.y_dim, # z_dim is passed as y_dim to super
+            z_dim=self.z_dim,
+            h_dims=self.h_dims,
+            dropout_rate=self.dropout_rate,
+            activation_fn=self.activation_fn,
+            enable_recon=self.enable_recon_loss
+        )
 
 
-    def encoder(self, x, reuse=False):
-        """ Encoder network.
-        Args:
-            :param x - input x.
-            :param reuse - whether to reuse old network on create new one.
-        Retuns:
-            z
-        """
+class FlatModelOpenMax(nn.Module):
+    x_dim: int
+    y_dim: int
+    z_dim: int
+    h_dims: list
+    dropout_rate: float
+    activation_fn: callable
+    enable_recon: bool
+
+    @nn.compact
+    def __call__(self, x, train: bool):
+        # Encoder
         net = x
-        with slim.arg_scope([slim.fully_connected], normalizer_fn=slim.batch_norm,
-                            weights_initializer=tf.contrib.layers.xavier_initializer(),
-                            activation_fn=self.activation_fn):
-            for i, num_unit in enumerate(self.h_dims):
-                net = slim.fully_connected(
-                    net, num_unit,
-                    reuse=reuse, scope='enc_{0}'.format(i))
-                if self.dropout:
-                    net = slim.dropout(net, keep_prob=self.keep_prob, is_training=self.is_training)
-        # It is very important to batch normalize the output of encoder.
-        z = slim.fully_connected(
-            net, self.z_dim, activation_fn=None, normalizer_fn=slim.batch_norm,
-            weights_initializer=tf.contrib.layers.xavier_initializer(),
-            reuse=reuse, scope='enc_z')
+        for i, num_unit in enumerate(self.h_dims):
+            net = nn.Dense(num_unit, name=f'enc_{i}')(net)
+            net = nn.BatchNorm(use_running_average=not train, name=f'enc_bn_{i}')(net)
+            net = self.activation_fn(net)
+            if self.dropout_rate > 0:
+                net = nn.Dropout(self.dropout_rate)(net, deterministic=not train)
 
-        return z
+        z = nn.Dense(self.z_dim, name='enc_z')(net)
+        z = nn.BatchNorm(use_running_average=not train, name='enc_z_bn')(z)
 
+        # In OpenMax, logits are z
+        logits = z
 
-    def build_model(self):
-        """
-        """
-        self.x = tf.placeholder(tf.float32, shape=[None, self.x_dim])
-        self.z = tf.placeholder(tf.float32, shape=[None, self.z_dim])
-        self.y = tf.placeholder(tf.float32, shape=[None, self.y_dim])
+        x_recon = None
+        # Decoder not used/implemented in OpenMaxFlat TF code (x_recon = None)
 
-        self.z = self.encoder(self.x)
+        return z, logits, x_recon
 
-        self.x_recon = None
-
-        logits = self.z
-
-        # Calculate class mean
-        self.class_means = self.bucket_mean(self.z, tf.argmax(self.y, axis=1), self.y_dim)
-
-        self.loss_fn_training_op(self.x, self.y, self.z, logits, self.x_recon, self.class_means)
-
-        self.pred_prob = tf.nn.softmax(logits=logits)
-        pred = tf.argmax(self.pred_prob, axis=1)
-        actual = tf.argmax(self.y, axis=1)
-        self.acc = tf.reduce_mean(tf.cast(tf.equal(pred, actual), tf.float32))
-
-        # For Inference, set is_training
-        self.is_training = False
-        self.z_test = self.encoder(self.x, reuse=True)
-        self.pred_prob_test = tf.nn.softmax(logits=self.z_test)
-        self.is_training = True
 
 class OpenMaxCNN(OpenMaxBase):
     def __init__(self, x_dim, x_ch, y_dim, conv_units, hidden_units,
@@ -267,211 +221,98 @@ class OpenMaxCNN(OpenMaxBase):
                  pooling_enable=False, pooling_kernel=[2,2],
                  pooling_stride=[2,2], pooling_padding='SAME',
                  pooling_type='avg', # 'avg' or 'max'
-                 activation_fn=tf.nn.relu,
+                 activation_fn=nn.relu,
+                 **kwargs):
 
-                 x_scale=UnitPosNegScale.scale,
-                 x_inverse_scale=UnitPosNegScale.inverse_scale,
-                 x_reshape=None,
-
-                 c_opt=tf.train.AdamOptimizer(learning_rate=0.001, beta1=0.5),
-
-                 decision_dist_fn = 'eucos',
-                 dropout=True, keep_prob=0.7,
-                 batch_size=128, iterations=5000,
-                 display_step=500, save_step=500,
-                 model_directory=None,  # Directory to save trained model to.
-                 tailsize = 20,
-                 alpharank = 4,
-                 ):
-        """
-        Args:
-        :param x_dim - dimension of the input
-        :param y_dim - number of known classes.
-        :param conv_units - a list of ints. The number of filters in each convolutional layer.
-        :param hidden_units - a list of ints. The of units in each fully connected layer.
-        :param kernel_sizes - a list or a list of lists. Size of the kernel of the conv2d.
-                              If a list with two ints all layers use the same kernel size.
-                              Otherwise if a list of list (example [[5,5], [4,4]]) each layer
-                              will have different kernel size.
-        :param strides - a list or a list of lists. The strides of each conv2d kernel.
-        :param paddings - padding for each conv2d. Default 'SAME'.
-        :param pooling_enable - if True, add pooling layer after each conv2d layer.
-        :param pooling_kernel - a list or a list of lists. The size of the pooling kernel.
-                                If a list with two ints all layers use the same kernel size.
-                                Otherwise if a list of list (example [[5,5], [4,4]]) each layer
-                                will have different kernel size.
-        :param pooling_stride - a list or a list of lists. The strides of each pooing kernel.
-        :param pooling_padding - padding for each pool2d layer. Default 'SAME'.
-        :param pooling_type - pooling layer type. supported 'avg' or 'max'. Default max_pool2d.
-        :param x_scale - an input scaling function. Default scale to range of [-1, 1].
-                         If none, the input will not be scaled.
-        :param x_inverse_scale - reverse scaling fn. by rescaling from [-1, 1] to original input scale.
-                                 If None, the the output of decoder(if there is a decoder) will rescaled.
-        :param x_reshape - a function to reshape the input before feeding to the networks input layer.
-                            If None, the input will not be reshaped.
-        :param c_opt - the Optimizer used when updating based on cross entropy loss. Default is AdamOptimizer.
-        :param batch_size - training batch size.
-        :param iterations - number of training iterations.
-        :param display_step - training info displaying interval.
-        :param save_step - model saving interval.
-        :param model_directory - directory to save model in.
-        :param decision_dist_fn - distance function used when calculating distance from MAV.
-        :param tailsize - int, openmax parameter which specifies the number instances to consider when performing the
-                            weibull tail fitting.
-        :param alpharank = int, openmax parameter which specifies the  number of top-k activation values to take
-                            values when redistributing the activation vector values.
-        """
         self.x_ch = x_ch
-
-        # Conv layer config
         self.conv_units = conv_units
-        if isinstance(kernel_sizes[0], list) or isinstance(kernel_sizes[0], tuple):
-            assert len(conv_units) == len(kernel_sizes)
-            self.kernel_sizes = kernel_sizes
-        else:
-            self.kernel_sizes = [kernel_sizes] * len(conv_units)
-
-        if isinstance(strides[0], list) or isinstance(strides[0], tuple):
-            assert len(conv_units) == len(strides)
-            self.strides = strides
-        else:
-            self.strides = [strides] * len(conv_units)
-
-        if isinstance(paddings, list):
-            assert len(conv_units) == len(paddings)
-            self.paddings = paddings
-        else:
-            self.paddings = [paddings] * len(conv_units)
-
-        # Conv pooling config
-        self.pooling_enable = pooling_enable
-        assert pooling_type in ['avg', 'max']   # supported pooling types.
-        self.pooling_type = pooling_type
-
-        if isinstance(pooling_kernel[0], list) or isinstance(pooling_kernel[0], tuple):
-            assert len(conv_units) == len(pooling_kernel)
-            self.pooling_kernels = pooling_kernel
-        else:
-            self.pooling_kernels = [pooling_kernel] * len(conv_units)
-
-        if isinstance(pooling_stride[0], list) or isinstance(pooling_stride[0], tuple):
-            assert len(conv_units) == len(pooling_stride)
-            self.pooling_strides = pooling_stride
-        else:
-            self.pooling_strides = [pooling_stride] * len(conv_units)
-
-        if isinstance(pooling_padding, list):
-            assert len(conv_units) == len(pooling_padding)
-            self.pooling_paddings = pooling_padding
-        else:
-            self.pooling_paddings = [pooling_padding] * len(conv_units)
-
-        # Fully connected layer config
         self.hidden_units = hidden_units
+        self.kernel_sizes = kernel_sizes if isinstance(kernel_sizes[0], (list, tuple)) else [kernel_sizes] * len(conv_units)
+        self.strides = strides if isinstance(strides[0], (list, tuple)) else [strides] * len(conv_units)
+        self.paddings = paddings if isinstance(paddings, list) else [paddings] * len(conv_units)
+
+        self.pooling_enable = pooling_enable
+        self.pooling_type = pooling_type
+        self.pooling_kernels = pooling_kernel if isinstance(pooling_kernel[0], (list, tuple)) else [pooling_kernel] * len(conv_units)
+        self.pooling_strides = pooling_stride if isinstance(pooling_stride[0], (list, tuple)) else [pooling_stride] * len(conv_units)
+        self.pooling_paddings = pooling_padding if isinstance(pooling_padding, list) else [pooling_padding] * len(conv_units)
 
         self.activation_fn = activation_fn
 
-        super(OpenMaxCNN, self).__init__(
-            x_dim, y_dim,
-            x_scale=x_scale, x_inverse_scale=x_inverse_scale, x_reshape=x_reshape,
-            c_opt=c_opt,
-            decision_dist_fn=decision_dist_fn, dropout=dropout, keep_prob=keep_prob,
-            batch_size=batch_size, iterations=iterations,
-            display_step=display_step, save_step=save_step,
-            model_directory=model_directory,
-            tailsize=tailsize, alpharank=alpharank)
+        super().__init__(x_dim, y_dim, **kwargs)
 
-        self.model_params += ['x_ch', 'conv_units', 'kernel_sizes', 'strides', 'paddings',
-                              'pooling_enable', 'pooling_type', 'pooling_kernel', 'pooling_strides',
-                              'pooling_padding', 'hidden_units', 'activation_fn']
+    def create_model(self):
+         return CNNModelOpenMax(
+            x_dim=self.x_dim,
+            x_ch=self.x_ch,
+            y_dim=self.y_dim,
+            z_dim=self.z_dim,
+            conv_units=self.conv_units,
+            hidden_units=self.hidden_units,
+            kernel_sizes=self.kernel_sizes,
+            strides=self.strides,
+            paddings=self.paddings,
+            pooling_enable=self.pooling_enable,
+            pooling_type=self.pooling_type,
+            pooling_kernels=self.pooling_kernels,
+            pooling_strides=self.pooling_strides,
+            pooling_paddings=self.pooling_paddings,
+            dropout_rate=self.dropout_rate,
+            activation_fn=self.activation_fn,
+            enable_recon=self.enable_recon_loss
+        )
 
-    def build_conv(self, x, reuse=False):
+class CNNModelOpenMax(nn.Module):
+    x_dim: tuple # (H, W)
+    x_ch: int
+    y_dim: int
+    z_dim: int
+    conv_units: list
+    hidden_units: list
+    kernel_sizes: list
+    strides: list
+    paddings: list
+    pooling_enable: bool
+    pooling_type: str
+    pooling_kernels: list
+    pooling_strides: list
+    pooling_paddings: list
+    dropout_rate: float
+    activation_fn: callable
+    enable_recon: bool
+
+    @nn.compact
+    def __call__(self, x, train: bool):
+        if x.ndim == 2:
+             x = x.reshape((-1, self.x_dim[0], self.x_dim[1], self.x_ch))
+
         net = x
-        with slim.arg_scope([slim.conv2d], padding='SAME',
-                            weights_initializer=tf.contrib.layers.xavier_initializer(),
-                            weights_regularizer=slim.l2_regularizer(0.0005),
-                            activation_fn=self.activation_fn):
-            for i, (c_unit, kernel_size, stride, padding, p_kernel, p_stride, p_padding) in enumerate(zip(
-                    self.conv_units, self.kernel_sizes, self.strides, self.paddings,
-                    self.pooling_kernels, self.pooling_strides, self.pooling_paddings)):
-                # Conv
-                net = slim.conv2d(net, c_unit, kernel_size, stride=stride,
-                                  normalizer_fn=slim.batch_norm, reuse=reuse,
-                                  padding=padding, scope='enc_conv{0}'.format(i))
+        for i, (c_unit, k_size, stride, pad) in enumerate(zip(self.conv_units, self.kernel_sizes, self.strides, self.paddings)):
+            net = nn.Conv(features=c_unit, kernel_size=k_size, strides=stride, padding=pad, name=f'enc_conv{i}')(net)
+            net = nn.BatchNorm(use_running_average=not train, name=f'enc_conv_bn{i}')(net)
+            net = self.activation_fn(net)
+            if self.pooling_enable:
+                p_k = self.pooling_kernels[i]
+                p_s = self.pooling_strides[i]
+                p_p = self.pooling_paddings[i]
+                if self.pooling_type == 'max':
+                    net = nn.max_pool(net, window_shape=p_k, strides=p_s, padding=p_p)
+                elif self.pooling_type == 'avg':
+                    net = nn.avg_pool(net, window_shape=p_k, strides=p_s, padding=p_p)
 
-                if self.display_step > 0:
-                    print 'Conv_{0}.shape = {1}'.format(i, net.get_shape())
-                # Pooling
-                if self.pooling_enable:
-                    if self.pooling_type == 'max':
-                        net = slim.max_pool2d(net, kernel_size=p_kernel, scope='enc_pool{0}'.format(i),
-                                              stride=p_stride, padding=p_padding)
-                    elif self.pooling_type == 'avg':
-                        net = slim.avg_pool2d(net, kernel_size=p_kernel, scope='enc_pool{0}'.format(i),
-                                              stride=p_stride, padding=p_padding)
+        net = net.reshape((net.shape[0], -1))
 
-                    if self.display_step > 0:
-                        print 'Pooling_{0}.shape = {1}'.format(i, net.get_shape())
-                # Dropout: Do NOT use dropout for conv layers. Experiments show it gives poor result.
-        return net
+        for i, h_unit in enumerate(self.hidden_units):
+            net = nn.Dense(h_unit, name=f'enc_full{i}')(net)
+            net = nn.BatchNorm(use_running_average=not train, name=f'enc_full_bn{i}')(net)
+            net = self.activation_fn(net)
+            if self.dropout_rate > 0:
+                net = nn.Dropout(self.dropout_rate)(net, deterministic=not train)
 
-    def encoder(self,  x, reuse=False):
-        """ Encoder network.
-        Args:
-            :param x - input x.
-            :param reuse - whether to reuse old network on create new one.
-        Retuns:
-            Latent variables z
-        """
-        # Conv Layers
-        net = self.build_conv(x, reuse=reuse)
-        net = slim.flatten(net)
+        z = nn.Dense(self.z_dim, name='enc_z')(net)
+        z = nn.BatchNorm(use_running_average=not train, name='enc_z_bn')(z)
 
-        # Fully Connected Layer
-        with slim.arg_scope([slim.fully_connected], normalizer_fn=slim.batch_norm,
-                            weights_initializer=tf.contrib.layers.xavier_initializer(),
-                            weights_regularizer=slim.l2_regularizer(0.0005),
-                            activation_fn=self.activation_fn):
-            for i, h_unit in enumerate(self.hidden_units):
-                net = slim.fully_connected(net, h_unit, normalizer_fn=slim.batch_norm,
-                                           reuse=reuse, scope='enc_full{0}'.format(i))
-                if self.dropout:
-                    net = slim.dropout(net, keep_prob=self.keep_prob, is_training=self.is_training,
-                                       scope='enc_full_dropout{0}'.format(i))
+        logits = z
+        x_recon = None
 
-        # Latent Variable
-        # It is very important to batch normalize the output of encoder.
-        z = slim.fully_connected(
-            net, self.z_dim, activation_fn=None, normalizer_fn=slim.batch_norm,
-            weights_initializer=tf.contrib.layers.xavier_initializer(),
-            reuse=reuse, scope='enc_z')
-
-        return z
-
-    def build_model(self):
-        self.x = tf.placeholder(tf.float32, [None, self.x_dim[0], self.x_dim[1], self.x_ch])
-        self.z = tf.placeholder(tf.float32, shape=[None, self.z_dim])
-        self.y = tf.placeholder(tf.float32, shape=[None, self.y_dim])
-
-        self.z = self.encoder(self.x)
-
-        self.x_recon = None
-
-        logits = self.z
-
-        # Calculate class mean
-        self.class_means = self.bucket_mean(self.z, tf.argmax(self.y, axis=1), self.y_dim)
-
-        self.loss_fn_training_op(slim.flatten(self.x), self.y, self.z,
-                                 logits, self.x_recon, self.class_means)
-
-        self.pred_prob = tf.nn.softmax(logits=logits)
-        pred = tf.argmax(self.pred_prob, axis=1)
-        actual = tf.argmax(self.y, axis=1)
-        self.acc = tf.reduce_mean(tf.cast(tf.equal(pred, actual), tf.float32))
-
-        # For Inference, set is_training
-        self.is_training = False
-        self.z_test = self.encoder(self.x, reuse=True)
-        self.pred_prob_test = tf.nn.softmax(logits=self.z_test)
-        self.is_training = True
+        return z, logits, x_recon
